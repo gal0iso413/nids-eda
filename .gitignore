@@ -5,6 +5,12 @@ wheels/
 # --- On-site inputs & outputs (never commit customer data) ---
 data/*
 !data/.gitkeep
+!data/master/
+!data/supply/
+data/master/*
+!data/master/.gitkeep
+data/supply/*
+!data/supply/.gitkeep
 
 reports/*
 !reports/.gitkeep

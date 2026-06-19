@@ -30,7 +30,7 @@ from scripts.onsite.discovery import (
 from scripts.onsite.figures import generate_figures
 from scripts.onsite.joins import run_join_checks
 from scripts.onsite.keys import apply_key_clean, detect_leading_zero_artifacts
-from scripts.onsite.loaders import read_columns_if_large
+from scripts.onsite.loaders import read_workbook_columns
 from scripts.onsite.progress import ProgressLogger
 from scripts.onsite.report import (
     write_executive_summary,
@@ -75,52 +75,45 @@ def smoke_test(output_dir: Path) -> list[CheckResult]:
     return results
 
 
+def _data_sheets(wb: WorkbookInfo) -> list:
+    sheets = [s for s in wb.sheets if s.nrows > 0]
+    if wb.layout == "split":
+        return sheets
+    if wb.role == "supply":
+        return [s for s in sheets if s.sheet_role == "supply"]
+    if wb.role == "master":
+        return [s for s in sheets if s.sheet_role != "supply"]
+    return sheets
+
+
+def _load_workbook(
+    wb: WorkbookInfo,
+    profile_columns: frozenset[str],
+    log: ProgressLogger | None = None,
+) -> pd.DataFrame:
+    sheets = _data_sheets(wb)
+    if not sheets:
+        raise ValueError(f"No data sheets in {wb.path}")
+    for s in sheets:
+        if log:
+            kind = "header" if s.has_header else "continuation"
+            log.load(f"{wb.path.name} / {s.name} — {s.nrows:,} rows ({kind})")
+    return read_workbook_columns(wb.path, sheets, list(profile_columns))
+
+
 def _load_master(wb: WorkbookInfo, log: ProgressLogger | None = None) -> pd.DataFrame:
-    cols = list(MASTER_PROFILE_COLUMNS)
-    frames = []
-    for s in wb.sheets:
-        if s.is_overview or s.nrows <= 0 or s.is_supply_candidate:
-            continue
-        if log:
-            log.load(f"{wb.path.name} / {s.name} — {s.nrows:,} rows")
-        frames.append(read_columns_if_large(wb.path, s.name, cols, s.nrows))
-    if not frames:
-        sheet = wb.master_sheet or wb.sheets[0].name
-        nrows = next(x.nrows for x in wb.sheets if x.name == sheet)
-        if log:
-            log.load(f"{wb.path.name} / {sheet} — {nrows:,} rows (fallback)")
-        return read_columns_if_large(wb.path, sheet, cols, nrows)
-    if len(frames) == 1:
-        return frames[0]
-    return pd.concat(frames, ignore_index=True)
+    return _load_workbook(wb, MASTER_PROFILE_COLUMNS, log)
 
 
 def _load_supply(wb: WorkbookInfo, log: ProgressLogger | None = None) -> pd.DataFrame:
-    cols = list(SUPPLY_PROFILE_COLUMNS)
-    frames = []
-    for s in wb.sheets:
-        if s.is_overview or s.nrows <= 0 or not s.is_supply_candidate:
-            continue
-        if log:
-            log.load(f"{wb.path.name} / {s.name} — {s.nrows:,} rows")
-        frames.append(read_columns_if_large(wb.path, s.name, cols, s.nrows))
-    if not frames:
-        if not wb.supply_sheet:
-            raise ValueError(f"No supply sheet in {wb.path}")
-        nrows = next(x.nrows for x in wb.sheets if x.name == wb.supply_sheet)
-        if log:
-            log.load(f"{wb.path.name} / {wb.supply_sheet} — {nrows:,} rows")
-        return read_columns_if_large(wb.path, wb.supply_sheet, cols, nrows)
-    if len(frames) == 1:
-        return frames[0]
-    return pd.concat(frames, ignore_index=True)
+    return _load_workbook(wb, SUPPLY_PROFILE_COLUMNS, log)
 
 def _concat_supply(
     workbooks: list[WorkbookInfo], log: ProgressLogger | None = None
 ) -> pd.DataFrame:
     frames = []
     for wb in workbooks:
-        if wb.role == "supply" and wb.supply_sheet:
+        if wb.role == "supply" and wb.sheets:
             frames.append(_load_supply(wb, log))
     if not frames:
         return pd.DataFrame()
@@ -136,7 +129,7 @@ def _concat_master(
     per_file: dict[str, int] = {}
 
     for wb in workbooks:
-        if wb.role == "master" and (wb.master_sheet or wb.sheets):
+        if wb.role == "master" and wb.sheets:
             df = _load_master(wb, log)
             per_file[wb.path.name] = len(df)
             frames.append(df)
@@ -193,12 +186,14 @@ def _workbook_inventory_lines(workbooks: list[WorkbookInfo]) -> list[str]:
         lines.append(f"### {wb.path.name} ({wb.role})")
         for s in wb.sheets:
             tag = []
-            if s.is_overview:
-                tag.append("overview")
-            if wb.supply_sheet == s.name:
-                tag.append("supply_data")
-            if wb.master_sheet == s.name:
+            if s.nrows <= 0:
+                tag.append("empty")
+            elif wb.role == "master":
                 tag.append("master_data")
+            elif wb.role == "supply":
+                tag.append("supply_data")
+            if not s.has_header:
+                tag.append("continuation")
             lines.append(
                 f"* Sheet `{s.name}`: {s.nrows:,} rows × {s.ncols} cols"
                 + (f" [{', '.join(tag)}]" if tag else "")
@@ -246,13 +241,7 @@ def _run_schema_checks(
             t0,
         )
         master_ncols = max(
-            (
-                s.ncols
-                for w in master_wbs
-                for s in w.sheets
-                if (w.master_sheet and s.name == w.master_sheet)
-                or (not w.master_sheet and s.nrows > 0 and not s.is_overview)
-            ),
+            (s.ncols for w in master_wbs for s in _data_sheets(w)),
             default=len(master_df.columns),
         )
         t0 = time.time()
@@ -296,12 +285,7 @@ def _run_schema_checks(
             t0,
         )
         supply_ncols = max(
-            (
-                s.ncols
-                for w in supply_wbs
-                for s in w.sheets
-                if w.supply_sheet and s.name == w.supply_sheet
-            ),
+            (s.ncols for w in supply_wbs for s in _data_sheets(w)),
             default=len(supply_df.columns),
         )
         t0 = time.time()
@@ -356,7 +340,7 @@ def run_validation(
     tier = tier_override if tier_override != "auto" else infer_tier(inventory["total_supply_rows"])
 
     if not workbooks:
-        r = CheckResult("discovery", "FAIL", f"No .xlsx files in {data_dir}")
+        r = CheckResult("discovery", "FAIL", f"No .xlsx files under {data_dir}")
         _append_check(checks, r, log, time.time())
         write_json_summary(output_dir, checks)
         log.finish(checks, output_dir)

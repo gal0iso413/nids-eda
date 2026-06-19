@@ -5,15 +5,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import pandas as pd
-
 from scripts.onsite.constants import (
     MASTER_SIGNATURE,
     OVERVIEW_SHEET_HINTS,
     SUPPLY_SIGNATURE,
     SUPPLY_SHEET_HINTS,
 )
-from scripts.onsite.loaders import list_sheets, probe_sheet_shape, read_sheet
+from scripts.onsite.loaders import (
+    list_sheets,
+    probe_data_rows,
+    probe_sheet_shape,
+    read_sheet,
+)
 
 
 @dataclass
@@ -21,8 +24,8 @@ class SheetInfo:
     name: str
     nrows: int
     ncols: int
-    is_overview: bool
-    is_supply_candidate: bool
+    has_header: bool = True
+    sheet_role: str | None = None  # flat layout only: master | supply
 
 
 @dataclass
@@ -30,6 +33,7 @@ class WorkbookInfo:
     path: Path
     role: str  # master | supply | unknown
     sheets: list[SheetInfo] = field(default_factory=list)
+    layout: str = "split"  # split | flat
     supply_sheet: str | None = None
     master_sheet: str | None = None
 
@@ -48,15 +52,51 @@ def _classify_role(columns: set[str]) -> str:
     return "unknown"
 
 
-def _sheet_flags(name: str, columns: set[str]) -> tuple[bool, bool]:
-    is_overview = any(h in name for h in OVERVIEW_SHEET_HINTS)
-    is_supply_candidate = any(h in name for h in SUPPLY_SHEET_HINTS) or (
+def _is_overview_sheet(name: str) -> bool:
+    return any(h in name for h in OVERVIEW_SHEET_HINTS)
+
+
+def _is_supply_sheet(name: str, columns: set[str]) -> bool:
+    return any(h in name for h in SUPPLY_SHEET_HINTS) or (
         "공급일자" in columns and "공급수량" in columns
     )
-    return is_overview, is_supply_candidate
 
 
-def discover_workbook(path: Path) -> WorkbookInfo:
+def discover_workbook_split(path: Path, role: str) -> WorkbookInfo:
+    """Fast discovery: role from folder; sheet 1 has header, rest are continuations."""
+    sheet_names = list_sheets(path)
+    sheets: list[SheetInfo] = []
+    ncols = 0
+
+    for index, sheet_name in enumerate(sheet_names):
+        has_header = index == 0
+        if has_header:
+            nrows, ncols = probe_sheet_shape(path, sheet_name)
+        else:
+            nrows = probe_data_rows(path, sheet_name)
+        if nrows <= 0:
+            continue
+        sheets.append(
+            SheetInfo(
+                name=sheet_name,
+                nrows=nrows,
+                ncols=ncols,
+                has_header=has_header,
+            )
+        )
+
+    info = WorkbookInfo(path=path, role=role, sheets=sheets, layout="split")
+    if sheets:
+        primary = sheets[0].name
+        if role == "master":
+            info.master_sheet = primary
+        elif role == "supply":
+            info.supply_sheet = primary
+    return info
+
+
+def discover_workbook_flat(path: Path) -> WorkbookInfo:
+    """Legacy flat data/ layout with column-based role and sheet sniffing."""
     sheet_names = list_sheets(path)
     sheets: list[SheetInfo] = []
     role_votes: dict[str, int] = {"master": 0, "supply": 0, "unknown": 0}
@@ -65,49 +105,60 @@ def discover_workbook(path: Path) -> WorkbookInfo:
         nrows, ncols = probe_sheet_shape(path, sheet_name)
         header_df = read_sheet(path, sheet_name, nrows=1)
         columns = set(header_df.columns.astype(str))
-        is_overview, is_supply_candidate = _sheet_flags(sheet_name, columns)
+        is_overview = _is_overview_sheet(sheet_name)
+        is_supply = _is_supply_sheet(sheet_name, columns)
+        if is_overview or nrows <= 0:
+            continue
+        sheet_role = "supply" if is_supply else "master"
         sheets.append(
             SheetInfo(
                 name=sheet_name,
                 nrows=nrows,
                 ncols=ncols,
-                is_overview=is_overview,
-                is_supply_candidate=is_supply_candidate,
+                has_header=True,
+                sheet_role=sheet_role,
             )
         )
-        if not is_overview and nrows > 0:
-            role_votes[_classify_role(columns)] += 1
+        role_votes[_classify_role(columns)] += 1
 
     role = max(role_votes, key=lambda k: role_votes[k])
     if role_votes[role] == 0:
         role = "unknown"
 
-    info = WorkbookInfo(path=path, role=role, sheets=sheets)
-
-    supply_candidates = [
-        s for s in sheets if s.is_supply_candidate and not s.is_overview and s.nrows > 0
-    ]
-    if supply_candidates:
-        info.supply_sheet = max(supply_candidates, key=lambda s: s.nrows).name
-
-    master_candidates = [
-        s
-        for s in sheets
-        if not s.is_overview and s.nrows > 0 and not s.is_supply_candidate
-    ]
-    if role == "master" and master_candidates:
-        info.master_sheet = max(master_candidates, key=lambda s: s.nrows).name
-    elif role == "master" and sheets:
-        non_overview = [s for s in sheets if not s.is_overview and s.nrows > 0]
-        if non_overview:
-            info.master_sheet = non_overview[0].name
-
+    info = WorkbookInfo(path=path, role=role, sheets=sheets, layout="flat")
+    if sheets:
+        role_sheets = [s for s in sheets if s.sheet_role == role]
+        primary_pool = role_sheets or sheets
+        primary = max(primary_pool, key=lambda s: s.nrows).name
+        if role == "supply":
+            info.supply_sheet = primary
+        elif role == "master":
+            info.master_sheet = primary
     return info
 
 
+def _uses_split_layout(data_dir: Path) -> bool:
+    return (data_dir / "master").is_dir() or (data_dir / "supply").is_dir()
+
+
 def discover_data_dir(data_dir: Path) -> list[WorkbookInfo]:
-    paths = sorted(data_dir.glob("*.xlsx"))
-    return [discover_workbook(p) for p in paths]
+    if _uses_split_layout(data_dir):
+        workbooks: list[WorkbookInfo] = []
+        master_dir = data_dir / "master"
+        supply_dir = data_dir / "supply"
+        if master_dir.is_dir():
+            workbooks.extend(
+                discover_workbook_split(path, "master")
+                for path in sorted(master_dir.glob("*.xlsx"))
+            )
+        if supply_dir.is_dir():
+            workbooks.extend(
+                discover_workbook_split(path, "supply")
+                for path in sorted(supply_dir.glob("*.xlsx"))
+            )
+        return workbooks
+
+    return [discover_workbook_flat(path) for path in sorted(data_dir.glob("*.xlsx"))]
 
 
 def aggregate_inventory(workbooks: list[WorkbookInfo]) -> dict:
@@ -117,11 +168,12 @@ def aggregate_inventory(workbooks: list[WorkbookInfo]) -> dict:
         "file_count": len(workbooks),
         "master_files": len(masters),
         "supply_files": len(supplies),
+        "layout": workbooks[0].layout if workbooks else "flat",
         "total_supply_rows": sum(
-            s.nrows
-            for w in supplies
-            for s in w.sheets
-            if w.supply_sheet and s.name == w.supply_sheet
+            s.nrows for w in supplies for s in w.sheets if s.nrows > 0
+        ),
+        "total_master_rows": sum(
+            s.nrows for w in masters for s in w.sheets if s.nrows > 0
         ),
         "workbooks": workbooks,
     }

@@ -2,7 +2,7 @@
 
 Use as regression expectations on representative splits. **Not** hardcoded production assumptions.
 
-## Sheet names
+## Sheet names and multi-sheet splits
 
 | Source | Supply data tab |
 |--------|-----------------|
@@ -10,7 +10,9 @@ Use as regression expectations on representative splits. **Not** hardcoded produ
 | Observed top7 | `공급내역 보고자료` |
 | Overview/metadata | `개요` or `표지` (not for modeling) |
 
-**Action:** Kit discovers any sheet whose name contains `공급내역` or has `공급일자` + `공급수량`.
+**On-site kit (recommended layout):** Place workbooks in `data/master/` and `data/supply/`. Role is inferred from the folder, not sheet names. Within each file, Sheet1 has headers; later sheets are row continuations without a repeated header — the kit concatenates all data sheets.
+
+**Legacy flat `data/*.xlsx`:** Falls back to column/name heuristics (sheet name contains `공급내역`, or header has `공급일자` + `공급수량`). Does not handle headerless continuation sheets reliably.
 
 ## Join keys
 

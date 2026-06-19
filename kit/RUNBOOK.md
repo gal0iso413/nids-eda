@@ -15,16 +15,20 @@ nids-onsite-kit/
   python/              # portable Python (after build_kit.ps1)
   wheels/              # offline pip wheels
   kit/scripts/         # validation code
-  data/                # place Excel files here
+  data/
+    master/            # master registration .xlsx
+    supply/            # supply transaction .xlsx
   reports/             # output reports and figures
 ```
+
+**Multi-sheet workbooks:** Put the full extract in the appropriate subfolder. Sheet1 has headers; additional sheets are row continuations (no repeated header). Sheet names do not matter — the kit loads every data sheet in the file.
 
 ## On-site timeline
 
 | Time | Task | Owner |
 |------|------|-------|
 | 0:00–0:10 | Unzip kit; run `run.bat --smoke` | You |
-| 0:10–0:20 | NIDS copies Excel files into `data/`; confirm periods | Joint |
+| 0:10–0:20 | NIDS copies Excel into `data\master\` and `data\supply\`; confirm periods | Joint |
 | 0:20–0:35 | `run.bat` (full validation) or `run.bat --phase discover,schema` | You |
 | 0:35–0:55 | Review join results in console + `reports/onsite_report_*.md` | You |
 | 0:55–1:15 | Review class 1/2/3 sections; open `reports/figures/` | You |
@@ -80,7 +84,8 @@ Do **not** expect Slack or network access on-site.
 | Issue | Action |
 |-------|--------|
 | `Portable Python not found` | Kit was not built; run `build_kit.ps1` before zipping |
-| No xlsx in data/ | FAIL discovery — confirm file path with NIDS |
+| No xlsx under `data/master/` or `data/supply/` | FAIL discovery — confirm paths with NIDS (legacy flat `data/*.xlsx` also supported) |
+| Supply row count looks like one sheet only | Workbook split across sheets — ensure files are under `data/supply/` so continuation sheets load |
 | Join rate 0% before clean | Expected on raw keys; check cleaned 3-key join line |
 | Very slow read | Confirm `python-calamine` in smoke test; use fewer split files first |
 | matplotlib missing | Figures skipped; markdown reports still generated |
